@@ -3,43 +3,114 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>班級到校打卡站</title>
+  <title>班級極速到校打卡站</title>
   <style>
-    body { font-family: sans-serif; text-align: center; padding: 30px 15px; background: #f4f7f6; }
-    .card { background: white; max-width: 400px; margin: auto; padding: 25px; border-radius: 16px; box-shadow: 0 4px 12px rgba(0,0,0,0.1); }
-    button { background: #2b7de9; color: white; border: none; padding: 14px 24px; font-size: 18px; border-radius: 10px; cursor: pointer; width: 100%; margin-top: 10px; }
-    input { width: 85%; padding: 12px; font-size: 18px; margin-top: 15px; border: 1px solid #ccc; border-radius: 8px; text-align: center; }
-    #status { margin-top: 20px; font-size: 20px; font-weight: bold; color: #1e8e3e; min-height: 60px; }
+    body { font-family: sans-serif; text-align: center; padding: 24px 14px; background: #f4f7f6; color: #222; }
+    .card { background: white; max-width: 420px; margin: auto; padding: 24px 20px; border-radius: 16px; box-shadow: 0 4px 14px rgba(0,0,0,0.08); }
+    h2 { margin-top: 0; margin-bottom: 12px; }
+    .badge { display: inline-block; font-size: 13px; padding: 4px 10px; border-radius: 99px; background: #e8f0fe; color: #1a73e8; margin-bottom: 16px; }
+    button { background: #2b7de9; color: white; border: none; padding: 14px 20px; font-size: 17px; border-radius: 10px; cursor: pointer; width: 100%; margin-top: 8px; font-weight: bold; }
+    button.secondary { background: #f1f3f4; color: #3c4043; font-size: 14px; padding: 10px; margin-top: 12px; font-weight: normal; }
+    input { width: 88%; padding: 12px; font-size: 18px; margin-top: 14px; border: 2px solid #dadce0; border-radius: 8px; text-align: center; outline: none; }
+    input:focus { border-color: #2b7de9; }
+    #status { margin-top: 18px; font-size: 20px; font-weight: bold; color: #1e8e3e; min-height: 56px; line-height: 1.4; }
+    #subStatus { font-size: 13px; color: #666; min-height: 20px; margin-top: 4px; }
   </style>
 </head>
 <body>
   <div class="card">
-    <h2>📱 班級到校打卡站</h2>
+    <h2>⚡ 班級極速到校打卡站</h2>
+    <div id="cacheInfo" class="badge">⏳ 正在載入學生名單...</div>
+
     <button id="nfcBtn" onclick="startNFC()">啟動 NFC 感應模式</button>
-    <p style="color:#666; font-size:14px;">或直接輸入學號測試：</p>
-    <input type="text" id="manualId" placeholder="輸入學號後按 Enter" onkeyup="if(event.key==='Enter') submitId(this.value)">
+
+    <input type="text" id="manualId" placeholder="輸入學號或卡號後按 Enter" onkeyup="if(event.key==='Enter') submitId(this.value)">
     <div id="status">請點擊上方按鈕啟動感應</div>
+    <div id="subStatus"></div>
+
+    <button class="secondary" onclick="syncStudentsFromGAS()">🔄 從 Google 試算表更新名單快取</button>
   </div>
 
   <script>
-    // ====== 請貼上你的 Google Apps Script 部署網址 (/exec 結尾) ======
+    // ====== 請填入你的設定 ======
+    // Firebase Realtime Database 網址 (結尾不要加斜線，例如 https://xxx-default-rtdb.firebaseio.com)
+    const FIREBASE_DB_URL = 'https://student-checkin-eba40-default-rtdb.asia-southeast1.firebasedatabase.app';
+    // Google Apps Script 網頁應用程式網址 (/exec 結尾，負責背景發送 Telegram 與同步名單)
     const GAS_URL = 'https://script.google.com/macros/s/AKfycbzLvfrJ2aj-sZmdgpu5Tj_g_XOoiXr4dPc7rFdlOUeVtNVvXQcySR6iHU2QbV65FphJ/exec';
-    // ===============================================================
+    // ============================
 
-    function playBeep() {
-      const ctx = new (window.AudioContext || window.webkitAudioContext)();
-      const osc = ctx.createOscillator();
-      osc.frequency.value = 880;
-      osc.connect(ctx.destination);
-      osc.start();
-      setTimeout(() => osc.stop(), 150);
+    // 本機快取名單：{ "卡片識別碼": { id: "80101", name: "王小明" } }
+    let studentMap = {};
+    let audioCtx = null;
+
+    // 1. 網頁載入時自動抓名單 (優先讀 Firebase，最快)
+    window.addEventListener('DOMContentLoaded', () => {
+      loadStudentsFromFirebase();
+    });
+
+    function playBeep(isSuccess = true) {
+      try {
+        if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.frequency.value = isSuccess ? 880 : 300;
+        gain.gain.value = 0.25;
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+        osc.start();
+        setTimeout(() => osc.stop(), isSuccess ? 120 : 250);
+      } catch (e) {}
     }
 
+    async function loadStudentsFromFirebase() {
+      const badge = document.getElementById('cacheInfo');
+      try {
+        const res = await fetch(`${FIREBASE_DB_URL}/students.json`);
+        const data = await res.json();
+        if (data && typeof data === 'object' && Object.keys(data).length > 0) {
+          studentMap = data;
+          badge.innerText = `✅ 已快取 ${Object.keys(studentMap).length} 位學生（極速模式就緒）`;
+        } else {
+          badge.innerText = '⚠️ Firebase 尚無名單，請點下方「更新名單快取」';
+        }
+      } catch (err) {
+        badge.innerText = '❌ 名單載入失敗：' + err.message;
+      }
+    }
+
+    // 從 GAS 讀取 Google 試算表「學生名單」，並寫入 Firebase 當快取
+    async function syncStudentsFromGAS() {
+      const badge = document.getElementById('cacheInfo');
+      badge.innerText = '⏳ 正在從試算表同步名單...';
+      try {
+        const res = await fetch(`${GAS_URL}?action=getStudents`);
+        const json = await res.json();
+        if (json.success && json.students) {
+          studentMap = json.students;
+          // 同步存進 Firebase 方便下次秒開
+          await fetch(`${FIREBASE_DB_URL}/students.json`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(studentMap)
+          });
+          badge.innerText = `✅ 已同步並快取 ${Object.keys(studentMap).length} 位學生`;
+        } else {
+          badge.innerText = '⚠️ 同步失敗：' + (json.message || '未知錯誤');
+        }
+      } catch (err) {
+        badge.innerText = '❌ 試算表連線失敗：' + err.message;
+      }
+    }
+
+    // 2. 啟動 Android Web NFC
     async function startNFC() {
       const status = document.getElementById('status');
+      // 順便解鎖手機音效權限
+      if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+
       if (!('NDEFReader' in window)) {
         status.style.color = '#d93025';
-        status.innerText = '此裝置或瀏覽器不支援 Web NFC（請用 Android Chrome）';
+        status.innerText = '此裝置不支援 Web NFC（請使用 Android Chrome）';
         return;
       }
       try {
@@ -51,11 +122,20 @@
 
         ndef.onreading = event => {
           const decoder = new TextDecoder();
+          let found = false;
           for (const record of event.message.records) {
             if (record.recordType === 'text') {
-              const studentId = decoder.decode(record.data);
-              submitId(studentId);
+              const studentId = decoder.decode(record.data).trim();
+              if (studentId) {
+                submitId(studentId);
+                found = true;
+                break;
+              }
             }
+          }
+          // 備援：若卡片沒有 text 紀錄，改讀硬體 UID
+          if (!found && event.serialNumber) {
+            submitId(event.serialNumber);
           }
         };
       } catch (error) {
@@ -64,33 +144,71 @@
       }
     }
 
-    async function submitId(id) {
-      if (!id) return;
-      const status = document.getElementById('status');
-      status.style.color = '#e37400';
-      status.innerText = '⏳ 傳送資料中...';
+    // 3. 極速打卡核心（本機比對 -> 立刻響鈴顯示 -> 背景寫 Firebase & 叫 GAS 發 Telegram）
+    function submitId(rawId) {
+      const cardId = String(rawId || '').trim();
+      if (!cardId) return;
       document.getElementById('manualId').value = '';
 
-      try {
-        // 使用 text/plain 避開瀏覽器 CORS 預檢限制
-        const response = await fetch(GAS_URL, {
-          method: 'POST',
-          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-          body: JSON.stringify({ cardId: id })
-        });
-        const res = await response.json();
-        if (res.success) {
-          playBeep();
-          status.style.color = '#1e8e3e';
-          status.innerText = `✅ ${res.name} 打卡成功！(${res.time})`;
-        } else {
-          status.style.color = '#d93025';
-          status.innerText = '❌ ' + res.message;
-        }
-      } catch (err) {
+      const status = document.getElementById('status');
+      const subStatus = document.getElementById('subStatus');
+      const student = studentMap[cardId];
+
+      // 查無此人
+      if (!student) {
+        playBeep(false);
         status.style.color = '#d93025';
-        status.innerText = '❌ 連線失敗：' + err.message;
+        status.innerText = `❌ 查無此識別碼：${cardId}`;
+        subStatus.innerText = '請確認「學生名單」有此代碼並按下方更新快取';
+        return;
       }
+
+      // 產生台灣時間字串
+      const now = new Date();
+      const dateStr = now.toLocaleDateString('en-CA', { timeZone: 'Asia/Taipei' }); // YYYY-MM-DD
+      const shortTime = now.toLocaleTimeString('zh-TW', { timeZone: 'Asia/Taipei', hour12: false, hour: '2-digit', minute: '2-digit' });
+      const fullTime = now.toLocaleString('zh-TW', { timeZone: 'Asia/Taipei', hour12: false });
+
+      // 【立刻回饋】不等網路，0.1 秒內直接響鈴＋更新畫面
+      playBeep(true);
+      status.style.color = '#1e8e3e';
+      status.innerText = `✅ ${student.name} 打卡成功！(${shortTime})`;
+      subStatus.innerText = '背景同步紀錄與通知中...';
+
+      // 【背景任務 A】寫入 Firebase Realtime Database
+      const record = {
+        cardId: cardId,
+        id: student.id,
+        name: student.name,
+        time: fullTime,
+        shortTime: shortTime,
+        status: '已到校',
+        timestamp: Date.now()
+      };
+
+      fetch(`${FIREBASE_DB_URL}/logs/${dateStr}.json`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(record)
+      })
+      .then(() => {
+        subStatus.innerText = `已寫入雲端 (${shortTime})`;
+      })
+      .catch(err => {
+        subStatus.innerText = `⚠️ Firebase 寫入失敗：${err.message}`;
+      });
+
+      // 【背景任務 B】非同步呼叫 GAS 發送 Telegram 通知（不卡住畫面）
+      fetch(GAS_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({
+          action: 'notifyOnly',
+          id: student.id,
+          name: student.name,
+          shortTime: shortTime
+        })
+      }).catch(() => {});
     }
   </script>
 </body>
