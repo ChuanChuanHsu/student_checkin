@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>班級到校打卡站</title>
+  <style>
+    body { font-family: sans-serif; text-align: center; padding: 30px 15px; background: #f4f7f6; }
+    .card { background: white; max-width: 400px; margin: auto; padding: 25px; border-radius: 16px; box-shadow: 0 4px 12px rgba(0,0,0,0.1); }
+    button { background: #2b7de9; color: white; border: none; padding: 14px 24px; font-size: 18px; border-radius: 10px; cursor: pointer; width: 100%; margin-top: 10px; }
+    input { width: 85%; padding: 12px; font-size: 18px; margin-top: 15px; border: 1px solid #ccc; border-radius: 8px; text-align: center; }
+    #status { margin-top: 20px; font-size: 20px; font-weight: bold; color: #1e8e3e; min-height: 60px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>📱 班級到校打卡站</h2>
+    <button id="nfcBtn" onclick="startNFC()">啟動 NFC 感應模式</button>
+    <p style="color:#666; font-size:14px;">或直接輸入學號測試：</p>
+    <input type="text" id="manualId" placeholder="輸入學號後按 Enter" onkeyup="if(event.key==='Enter') submitId(this.value)">
+    <div id="status">請點擊上方按鈕啟動感應</div>
+  </div>
+
+  <script>
+    // ====== 請貼上你的 Google Apps Script 部署網址 (/exec 結尾) ======
+    const GAS_URL = 'https://script.google.com/macros/s/AKfycbzLvfrJ2aj-sZmdgpu5Tj_g_XOoiXr4dPc7rFdlOUeVtNVvXQcySR6iHU2QbV65FphJ/exec';
+    // ===============================================================
+
+    function playBeep() {
+      const ctx = new (window.AudioContext || window.webkitAudioContext)();
+      const osc = ctx.createOscillator();
+      osc.frequency.value = 880;
+      osc.connect(ctx.destination);
+      osc.start();
+      setTimeout(() => osc.stop(), 150);
+    }
+
+    async function startNFC() {
+      const status = document.getElementById('status');
+      if (!('NDEFReader' in window)) {
+        status.style.color = '#d93025';
+        status.innerText = '此裝置或瀏覽器不支援 Web NFC（請用 Android Chrome）';
+        return;
+      }
+      try {
+        const ndef = new NDEFReader();
+        await ndef.scan();
+        document.getElementById('nfcBtn').style.display = 'none';
+        status.style.color = '#1a73e8';
+        status.innerText = '🟢 感應待機中...請將手機靠上';
+
+        ndef.onreading = event => {
+          const decoder = new TextDecoder();
+          for (const record of event.message.records) {
+            if (record.recordType === 'text') {
+              const studentId = decoder.decode(record.data);
+              submitId(studentId);
+            }
+          }
+        };
+      } catch (error) {
+        status.style.color = '#d93025';
+        status.innerText = '啟動失敗：' + error;
+      }
+    }
+
+    async function submitId(id) {
+      if (!id) return;
+      const status = document.getElementById('status');
+      status.style.color = '#e37400';
+      status.innerText = '⏳ 傳送資料中...';
+      document.getElementById('manualId').value = '';
+
+      try {
+        // 使用 text/plain 避開瀏覽器 CORS 預檢限制
+        const response = await fetch(GAS_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({ cardId: id })
+        });
+        const res = await response.json();
+        if (res.success) {
+          playBeep();
+          status.style.color = '#1e8e3e';
+          status.innerText = `✅ ${res.name} 打卡成功！(${res.time})`;
+        } else {
+          status.style.color = '#d93025';
+          status.innerText = '❌ ' + res.message;
+        }
+      } catch (err) {
+        status.style.color = '#d93025';
+        status.innerText = '❌ 連線失敗：' + err.message;
+      }
+    }
+  </script>
+</body>
+</html>
