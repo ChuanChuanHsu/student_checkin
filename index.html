@@ -11,10 +11,21 @@
     .badge { display: inline-block; font-size: 13px; padding: 4px 10px; border-radius: 99px; background: #e8f0fe; color: #1a73e8; margin-bottom: 16px; }
     button { background: #2b7de9; color: white; border: none; padding: 14px 20px; font-size: 17px; border-radius: 10px; cursor: pointer; width: 100%; margin-top: 8px; font-weight: bold; }
     button.secondary { background: #f1f3f4; color: #3c4043; font-size: 14px; padding: 10px; margin-top: 12px; font-weight: normal; }
-    input { width: 88%; padding: 12px; font-size: 18px; margin-top: 14px; border: 2px solid #dadce0; border-radius: 8px; text-align: center; outline: none; }
+    button.add-btn { background: #1e8e3e; font-size: 16px; padding: 12px; margin-top: 10px; }
+    button.cancel-btn { background: #dadce0; color: #3c4043; font-size: 15px; padding: 10px; margin-top: 8px; }
+    input { width: 90%; padding: 11px; font-size: 16px; margin-top: 8px; border: 1.5px solid #dadce0; border-radius: 8px; text-align: center; outline: none; box-sizing: border-box; }
     input:focus { border-color: #2b7de9; }
-    #status { margin-top: 18px; font-size: 20px; font-weight: bold; color: #1e8e3e; min-height: 56px; line-height: 1.4; }
+    #status { margin-top: 18px; font-size: 20px; font-weight: bold; color: #1e8e3e; min-height: 48px; line-height: 1.4; }
     #subStatus { font-size: 13px; color: #666; min-height: 20px; margin-top: 4px; }
+    #addPromptBox { display: none; margin-top: 12px; padding: 12px; background: #fce8e6; border-radius: 10px; }
+
+    /* 彈跳新增表單樣式 */
+    .modal-overlay { display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.45); align-items: center; justify-content: center; padding: 16px; z-index: 99; }
+    .modal { background: white; width: 100%; max-width: 360px; padding: 20px; border-radius: 16px; box-shadow: 0 8px 24px rgba(0,0,0,0.2); text-align: left; }
+    .modal h3 { margin: 0 0 12px 0; text-align: center; color: #1a73e8; }
+    .field label { display: block; font-size: 13px; color: #555; margin-top: 8px; font-weight: bold; }
+    .field input { width: 100%; text-align: left; margin-top: 4px; padding: 9px 10px; }
+    .field input[readonly] { background: #f1f3f4; color: #666; }
   </style>
 </head>
 <body>
@@ -28,7 +39,41 @@
     <div id="status">請點擊上方按鈕啟動感應</div>
     <div id="subStatus"></div>
 
+    <div id="addPromptBox">
+      <div style="font-size:14px; color:#c5221f; font-weight:bold;">此識別碼尚未登錄，是否立即新增至學生名單？</div>
+      <button class="add-btn" onclick="openAddModal()">＋ 新增至學生名單</button>
+    </div>
+
     <button class="secondary" onclick="syncStudentsFromGAS()">🔄 從 Google 試算表更新名單快取</button>
+  </div>
+
+  <!-- 新增學生資料表單 -->
+  <div id="addModal" class="modal-overlay">
+    <div class="modal">
+      <h3>📝 新增學生資料</h3>
+      <div class="field">
+        <label>卡片 / 手機識別碼</label>
+        <input type="text" id="newCardId" readonly>
+      </div>
+      <div class="field">
+        <label>學號</label>
+        <input type="text" id="newId" placeholder="例如：80101">
+      </div>
+      <div class="field">
+        <label>班級</label>
+        <input type="text" id="newClass" placeholder="例如：801">
+      </div>
+      <div class="field">
+        <label>座號</label>
+        <input type="number" id="newSeat" placeholder="例如：1">
+      </div>
+      <div class="field">
+        <label>姓名</label>
+        <input type="text" id="newName" placeholder="例如：王小明">
+      </div>
+      <button class="add-btn" onclick="saveNewStudent()">儲存並立即打卡</button>
+      <button class="cancel-btn" onclick="closeAddModal()">取消</button>
+    </div>
   </div>
 
   <script>
@@ -39,11 +84,10 @@
     const GAS_URL = 'https://script.google.com/macros/s/AKfycbzLvfrJ2aj-sZmdgpu5Tj_g_XOoiXr4dPc7rFdlOUeVtNVvXQcySR6iHU2QbV65FphJ/exec';
     // ============================
 
-    // 本機快取名單：{ "卡片識別碼": { id: "80101", name: "王小明" } }
     let studentMap = {};
     let audioCtx = null;
+    let pendingCardId = '';
 
-    // 1. 網頁載入時自動抓名單 (優先讀 Firebase，最快)
     window.addEventListener('DOMContentLoaded', () => {
       loadStudentsFromFirebase();
     });
@@ -78,7 +122,6 @@
       }
     }
 
-    // 從 GAS 讀取 Google 試算表「學生名單」，並寫入 Firebase 當快取
     async function syncStudentsFromGAS() {
       const badge = document.getElementById('cacheInfo');
       badge.innerText = '⏳ 正在從試算表同步名單...';
@@ -87,7 +130,6 @@
         const json = await res.json();
         if (json.success && json.students) {
           studentMap = json.students;
-          // 同步存進 Firebase 方便下次秒開
           await fetch(`${FIREBASE_DB_URL}/students.json`, {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
@@ -102,10 +144,8 @@
       }
     }
 
-    // 2. 啟動 Android Web NFC
     async function startNFC() {
       const status = document.getElementById('status');
-      // 順便解鎖手機音效權限
       if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
 
       if (!('NDEFReader' in window)) {
@@ -133,7 +173,6 @@
               }
             }
           }
-          // 備援：若卡片沒有 text 紀錄，改讀硬體 UID
           if (!found && event.serialNumber) {
             submitId(event.serialNumber);
           }
@@ -144,7 +183,6 @@
       }
     }
 
-    // 3. 極速打卡核心（本機比對 -> 立刻響鈴顯示 -> 背景寫 Firebase & 叫 GAS 發 Telegram）
     function submitId(rawId) {
       const cardId = String(rawId || '').trim();
       if (!cardId) return;
@@ -152,33 +190,38 @@
 
       const status = document.getElementById('status');
       const subStatus = document.getElementById('subStatus');
+      const promptBox = document.getElementById('addPromptBox');
       const student = studentMap[cardId];
 
-      // 查無此人
+      // 查無此人 -> 顯示「是否新增至學生名單」提示框
       if (!student) {
         playBeep(false);
+        pendingCardId = cardId;
         status.style.color = '#d93025';
-        status.innerText = `❌ 查無此識別碼：${cardId}`;
-        subStatus.innerText = '請確認「學生名單」有此代碼並按下方更新快取';
+        status.innerText = `❌ 未登錄的識別碼：${cardId}`;
+        subStatus.innerText = '';
+        promptBox.style.display = 'block';
         return;
       }
 
-      // 產生台灣時間字串
+      // 有查到 -> 隱藏新增提示並立刻打卡
+      promptBox.style.display = 'none';
       const now = new Date();
-      const dateStr = now.toLocaleDateString('en-CA', { timeZone: 'Asia/Taipei' }); // YYYY-MM-DD
+      const dateStr = now.toLocaleDateString('en-CA', { timeZone: 'Asia/Taipei' });
       const shortTime = now.toLocaleTimeString('zh-TW', { timeZone: 'Asia/Taipei', hour12: false, hour: '2-digit', minute: '2-digit' });
       const fullTime = now.toLocaleString('zh-TW', { timeZone: 'Asia/Taipei', hour12: false });
 
-      // 【立刻回饋】不等網路，0.1 秒內直接響鈴＋更新畫面
       playBeep(true);
       status.style.color = '#1e8e3e';
-      status.innerText = `✅ ${student.name} 打卡成功！(${shortTime})`;
+      const label = (student.className || student.seat) ? `${student.className || ''} ${student.seat || ''}號 ` : '';
+      status.innerText = `✅ ${label}${student.name} 打卡成功！(${shortTime})`;
       subStatus.innerText = '背景同步紀錄與通知中...';
 
-      // 【背景任務 A】寫入 Firebase Realtime Database
       const record = {
         cardId: cardId,
         id: student.id,
+        className: student.className || '',
+        seat: student.seat || '',
         name: student.name,
         time: fullTime,
         shortTime: shortTime,
@@ -198,17 +241,76 @@
         subStatus.innerText = `⚠️ Firebase 寫入失敗：${err.message}`;
       });
 
-      // 【背景任務 B】非同步呼叫 GAS 發送 Telegram 通知（不卡住畫面）
       fetch(GAS_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
         body: JSON.stringify({
           action: 'notifyOnly',
           id: student.id,
+          className: student.className || '',
+          seat: student.seat || '',
           name: student.name,
           shortTime: shortTime
         })
       }).catch(() => {});
+    }
+
+    // 開啟與關閉新增學生表單
+    function openAddModal() {
+      document.getElementById('newCardId').value = pendingCardId;
+      document.getElementById('newId').value = '';
+      document.getElementById('newClass').value = '';
+      document.getElementById('newSeat').value = '';
+      document.getElementById('newName').value = '';
+      document.getElementById('addModal').style.display = 'flex';
+    }
+
+    function closeAddModal() {
+      document.getElementById('addModal').style.display = 'none';
+    }
+
+    // 儲存新學生 -> 同步更新本機、Firebase、Google 試算表，並立刻完成打卡
+    async function saveNewStudent() {
+      const cardId = document.getElementById('newCardId').value.trim();
+      const id = document.getElementById('newId').value.trim();
+      const className = document.getElementById('newClass').value.trim();
+      const seat = document.getElementById('newSeat').value.trim();
+      const name = document.getElementById('newName').value.trim();
+
+      if (!id || !name) {
+        alert('請至少填寫「學號」與「姓名」');
+        return;
+      }
+
+      const newStudent = { id, className, seat, name };
+      // 1. 立刻更新本機快取
+      studentMap[cardId] = newStudent;
+      document.getElementById('cacheInfo').innerText = `✅ 已快取 ${Object.keys(studentMap).length} 位學生（極速模式就緒）`;
+      closeAddModal();
+
+      // 2. 寫入 Firebase /students/{cardId}
+      fetch(`${FIREBASE_DB_URL}/students/${encodeURIComponent(cardId)}.json`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(newStudent)
+      }).catch(() => {});
+
+      // 3. 背景寫入 Google 試算表「學生名單」
+      fetch(GAS_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({
+          action: 'addStudent',
+          id,
+          className,
+          seat,
+          name,
+          cardId
+        })
+      }).catch(() => {});
+
+      // 4. 立刻幫這位學生完成今天的打卡
+      submitId(cardId);
     }
   </script>
 </body>
