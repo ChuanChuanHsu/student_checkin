@@ -19,19 +19,19 @@
     #subStatus { font-size: 13px; color: #666; min-height: 20px; margin-top: 4px; }
     #addPromptBox { display: none; margin-top: 12px; padding: 12px; background: #fce8e6; border-radius: 10px; }
 
-    /* 彈跳新增表單樣式 */
     .modal-overlay { display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.45); align-items: center; justify-content: center; padding: 16px; z-index: 99; }
     .modal { background: white; width: 100%; max-width: 360px; padding: 20px; border-radius: 16px; box-shadow: 0 8px 24px rgba(0,0,0,0.2); text-align: left; }
     .modal h3 { margin: 0 0 12px 0; text-align: center; color: #1a73e8; }
     .field label { display: block; font-size: 13px; color: #555; margin-top: 8px; font-weight: bold; }
     .field input { width: 100%; text-align: left; margin-top: 4px; padding: 9px 10px; }
     .field input[readonly] { background: #f1f3f4; color: #666; }
+    #rosterHint { font-size: 12px; color: #1e8e3e; min-height: 16px; margin-top: 4px; }
   </style>
 </head>
 <body>
   <div class="card">
     <h2>⚡ 班級極速到校打卡站</h2>
-    <div id="cacheInfo" class="badge">⏳ 正在載入學生名單...</div>
+    <div id="cacheInfo" class="badge">⏳ 正在載入名單...</div>
 
     <button id="nfcBtn" onclick="startNFC()">啟動 NFC 感應模式</button>
 
@@ -40,11 +40,11 @@
     <div id="subStatus"></div>
 
     <div id="addPromptBox">
-      <div style="font-size:14px; color:#c5221f; font-weight:bold;">此識別碼尚未登錄，是否立即新增至學生名單？</div>
+      <div style="font-size:14px; color:#c5221f; font-weight:bold;">此識別碼尚未登錄（已先留存打卡紀錄）<br>是否立即新增至學生名單？</div>
       <button class="add-btn" onclick="openAddModal()">＋ 新增至學生名單</button>
     </div>
 
-    <button class="secondary" onclick="syncStudentsFromGAS()">🔄 從 Google 試算表更新名單快取</button>
+    <button class="secondary" onclick="syncAllFromGAS()">🔄 從試算表同步「學生名單」與「全校名單」</button>
   </div>
 
   <!-- 新增學生資料表單 -->
@@ -56,8 +56,9 @@
         <input type="text" id="newCardId" readonly>
       </div>
       <div class="field">
-        <label>學號</label>
-        <input type="text" id="newId" placeholder="例如：80101">
+        <label>學號（輸入後自動帶入班級座號姓名）</label>
+        <input type="text" id="newId" placeholder="例如：1140001" oninput="autoFillFromRoster(this.value)">
+        <div id="rosterHint"></div>
       </div>
       <div class="field">
         <label>班級</label>
@@ -71,7 +72,7 @@
         <label>姓名</label>
         <input type="text" id="newName" placeholder="例如：王小明">
       </div>
-      <button class="add-btn" onclick="saveNewStudent()">儲存並立即打卡</button>
+      <button class="add-btn" onclick="saveNewStudent()">儲存並補記打卡</button>
       <button class="cancel-btn" onclick="closeAddModal()">取消</button>
     </div>
   </div>
@@ -84,12 +85,13 @@
     const GAS_URL = 'https://script.google.com/macros/s/AKfycbzLvfrJ2aj-sZmdgpu5Tj_g_XOoiXr4dPc7rFdlOUeVtNVvXQcySR6iHU2QbV65FphJ/exec';
     // ============================
 
-    let studentMap = {};
+    let studentMap = {}; // 已綁定識別碼名單
+    let rosterMap = {};  // 全校名單（以學號為 key）
     let audioCtx = null;
     let pendingCardId = '';
 
     window.addEventListener('DOMContentLoaded', () => {
-      loadStudentsFromFirebase();
+      loadCacheFromFirebase();
     });
 
     function playBeep(isSuccess = true) {
@@ -106,41 +108,53 @@
       } catch (e) {}
     }
 
-    async function loadStudentsFromFirebase() {
+    async function loadCacheFromFirebase() {
       const badge = document.getElementById('cacheInfo');
       try {
-        const res = await fetch(`${FIREBASE_DB_URL}/students.json`);
-        const data = await res.json();
-        if (data && typeof data === 'object' && Object.keys(data).length > 0) {
-          studentMap = data;
-          badge.innerText = `✅ 已快取 ${Object.keys(studentMap).length} 位學生（極速模式就緒）`;
-        } else {
-          badge.innerText = '⚠️ Firebase 尚無名單，請點下方「更新名單快取」';
-        }
+        const [sRes, rRes] = await Promise.all([
+          fetch(`${FIREBASE_DB_URL}/students.json`),
+          fetch(`${FIREBASE_DB_URL}/roster.json`)
+        ]);
+        const sData = await sRes.json();
+        const rData = await rRes.json();
+        studentMap = (sData && typeof sData === 'object') ? sData : {};
+        rosterMap = (rData && typeof rData === 'object') ? rData : {};
+        badge.innerText = `✅ 已快取：綁定 ${Object.keys(studentMap).length} 人｜總名單 ${Object.keys(rosterMap).length} 人`;
       } catch (err) {
-        badge.innerText = '❌ 名單載入失敗：' + err.message;
+        badge.innerText = '❌ 快取載入失敗：' + err.message;
       }
     }
 
-    async function syncStudentsFromGAS() {
+    async function syncAllFromGAS() {
       const badge = document.getElementById('cacheInfo');
       badge.innerText = '⏳ 正在從試算表同步名單...';
       try {
-        const res = await fetch(`${GAS_URL}?action=getStudents`);
-        const json = await res.json();
-        if (json.success && json.students) {
-          studentMap = json.students;
+        const [sRes, rRes] = await Promise.all([
+          fetch(`${GAS_URL}?action=getStudents`),
+          fetch(`${GAS_URL}?action=getRoster`)
+        ]);
+        const sJson = await sRes.json();
+        const rJson = await rRes.json();
+
+        if (sJson.success) {
+          studentMap = sJson.students || {};
           await fetch(`${FIREBASE_DB_URL}/students.json`, {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(studentMap)
           });
-          badge.innerText = `✅ 已同步並快取 ${Object.keys(studentMap).length} 位學生`;
-        } else {
-          badge.innerText = '⚠️ 同步失敗：' + (json.message || '未知錯誤');
         }
+        if (rJson.success) {
+          rosterMap = rJson.roster || {};
+          await fetch(`${FIREBASE_DB_URL}/roster.json`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(rosterMap)
+          });
+        }
+        badge.innerText = `✅ 已同步：綁定 ${Object.keys(studentMap).length} 人｜總名單 ${Object.keys(rosterMap).length} 人`;
       } catch (err) {
-        badge.innerText = '❌ 試算表連線失敗：' + err.message;
+        badge.innerText = '❌ 試算表同步失敗：' + err.message;
       }
     }
 
@@ -193,24 +207,57 @@
       const promptBox = document.getElementById('addPromptBox');
       const student = studentMap[cardId];
 
-      // 查無此人 -> 顯示「是否新增至學生名單」提示框
-      if (!student) {
-        playBeep(false);
-        pendingCardId = cardId;
-        status.style.color = '#d93025';
-        status.innerText = `❌ 未登錄的識別碼：${cardId}`;
-        subStatus.innerText = '';
-        promptBox.style.display = 'block';
-        return;
-      }
-
-      // 有查到 -> 隱藏新增提示並立刻打卡
-      promptBox.style.display = 'none';
       const now = new Date();
       const dateStr = now.toLocaleDateString('en-CA', { timeZone: 'Asia/Taipei' });
       const shortTime = now.toLocaleTimeString('zh-TW', { timeZone: 'Asia/Taipei', hour12: false, hour: '2-digit', minute: '2-digit' });
       const fullTime = now.toLocaleString('zh-TW', { timeZone: 'Asia/Taipei', hour12: false });
 
+      // 查無此人 -> 一樣記入 Firebase & 試算表「打卡紀錄」，同時詢問是否新增
+      if (!student) {
+        playBeep(false);
+        pendingCardId = cardId;
+        status.style.color = '#d93025';
+        status.innerText = `❌ 未登錄的識別碼：${cardId}`;
+        subStatus.innerText = '正在留存未登錄打卡紀錄...';
+        promptBox.style.display = 'block';
+
+        const record = {
+          cardId: cardId,
+          id: '未登錄',
+          className: '',
+          seat: '',
+          name: '未登錄',
+          time: fullTime,
+          shortTime: shortTime,
+          status: '未登錄卡片',
+          timestamp: Date.now()
+        };
+
+        fetch(`${FIREBASE_DB_URL}/logs/${dateStr}.json`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(record)
+        }).then(() => {
+          subStatus.innerText = `已將未登錄識別碼寫入雲端 (${shortTime})`;
+        }).catch(() => {});
+
+        fetch(GAS_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({
+            action: 'notifyOnly',
+            isUnregistered: true,
+            cardId: cardId,
+            id: '未登錄',
+            name: '未登錄',
+            shortTime: shortTime
+          })
+        }).catch(() => {});
+        return;
+      }
+
+      // 有查到 -> 隱藏新增提示並立刻打卡
+      promptBox.style.display = 'none';
       playBeep(true);
       status.style.color = '#1e8e3e';
       const label = (student.className || student.seat) ? `${student.className || ''} ${student.seat || ''}號 ` : '';
@@ -233,11 +280,9 @@
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(record)
-      })
-      .then(() => {
+      }).then(() => {
         subStatus.innerText = `已寫入雲端 (${shortTime})`;
-      })
-      .catch(err => {
+      }).catch(err => {
         subStatus.innerText = `⚠️ Firebase 寫入失敗：${err.message}`;
       });
 
@@ -246,6 +291,8 @@
         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
         body: JSON.stringify({
           action: 'notifyOnly',
+          isUnregistered: false,
+          cardId: cardId,
           id: student.id,
           className: student.className || '',
           seat: student.seat || '',
@@ -255,13 +302,13 @@
       }).catch(() => {});
     }
 
-    // 開啟與關閉新增學生表單
     function openAddModal() {
       document.getElementById('newCardId').value = pendingCardId;
       document.getElementById('newId').value = '';
       document.getElementById('newClass').value = '';
       document.getElementById('newSeat').value = '';
       document.getElementById('newName').value = '';
+      document.getElementById('rosterHint').innerText = '';
       document.getElementById('addModal').style.display = 'flex';
     }
 
@@ -269,7 +316,23 @@
       document.getElementById('addModal').style.display = 'none';
     }
 
-    // 儲存新學生 -> 同步更新本機、Firebase、Google 試算表，並立刻完成打卡
+    // 輸入學號時自動從「全校名單」快取抓出班級、座號、姓名
+    function autoFillFromRoster(rawStudentId) {
+      const sid = String(rawStudentId || '').trim();
+      const hint = document.getElementById('rosterHint');
+      const match = rosterMap[sid];
+      if (match) {
+        document.getElementById('newClass').value = match.className || '';
+        document.getElementById('newSeat').value = match.seat || '';
+        document.getElementById('newName').value = match.name || '';
+        hint.style.color = '#1e8e3e';
+        hint.innerText = `✅ 已自動帶入：${match.className} ${match.seat}號 ${match.name}`;
+      } else {
+        hint.style.color = '#888';
+        hint.innerText = sid ? '總名單中查無此學號，請手動填寫' : '';
+      }
+    }
+
     async function saveNewStudent() {
       const cardId = document.getElementById('newCardId').value.trim();
       const id = document.getElementById('newId').value.trim();
@@ -283,19 +346,16 @@
       }
 
       const newStudent = { id, className, seat, name };
-      // 1. 立刻更新本機快取
       studentMap[cardId] = newStudent;
-      document.getElementById('cacheInfo').innerText = `✅ 已快取 ${Object.keys(studentMap).length} 位學生（極速模式就緒）`;
+      document.getElementById('cacheInfo').innerText = `✅ 已快取：綁定 ${Object.keys(studentMap).length} 人｜總名單 ${Object.keys(rosterMap).length} 人`;
       closeAddModal();
 
-      // 2. 寫入 Firebase /students/{cardId}
       fetch(`${FIREBASE_DB_URL}/students/${encodeURIComponent(cardId)}.json`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(newStudent)
       }).catch(() => {});
 
-      // 3. 背景寫入 Google 試算表「學生名單」
       fetch(GAS_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
@@ -309,7 +369,7 @@
         })
       }).catch(() => {});
 
-      // 4. 立刻幫這位學生完成今天的打卡
+      // 儲存完成後立刻補記該生的正式打卡紀錄
       submitId(cardId);
     }
   </script>
